@@ -1,0 +1,268 @@
+name: Actualisation Consulair
+
+on:
+  schedule:
+    - cron: '17 7 * * 1'
+      timezone: America/Toronto
+  workflow_dispatch:
+    inputs:
+      publier:
+        description: Publier sur le site Consulair
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: consulair-pages
+  cancel-in-progress: false
+
+jobs:
+  verifier:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Installer les lecteurs du registre et des PDF
+        run: python -m pip install 'beautifulsoup4==4.15.0' 'pdfplumber==0.11.9'
+      - name: Vérifier les sources et générer le site
+        shell: bash
+        run: |
+          python - index.html site/index.html <<'PY'
+          import html
+          import io
+          import json
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          from zoneinfo import ZoneInfo
+          
+          import pdfplumber
+          from bs4 import BeautifulSoup
+          
+          REGISTRE = "https://www.ceaeq.gouv.qc.ca/accreditation/pala/lla01.htm"
+          MAX_OCTETS = 20 * 1024 * 1024
+          
+          
+          def telecharger(url):
+              verifier_url(url)
+              return subprocess.run(
+                  ["curl", "--fail", "--silent", "--show-error", "--max-time", "30",
+                   "--retry", "2", "--retry-max-time", "65", "--max-filesize", str(MAX_OCTETS), url],
+                  check=True, capture_output=True,
+              ).stdout
+          
+          
+          def verifier_url(url):
+              parties = urlsplit(url)
+              if parties.scheme != "https" or parties.netloc != urlsplit(REGISTRE).netloc:
+                  raise ValueError(f"Adresse hors du site officiel : {url}")
+          
+          
+          def ouvrir_pdf(url):
+              verifier_url(url)
+              contenu = telecharger(url)
+              if not contenu.startswith(b"%PDF-"):
+                  raise ValueError(f"Le document reçu n’est pas un PDF : {url}")
+              return pdfplumber.open(io.BytesIO(contenu))
+          
+          
+          def referentiel(url):
+              options = []
+              domaines = set()
+              domaine = None
+              with ouvrir_pdf(url) as pdf:
+                  couverture = pdf.pages[0].extract_text() or ""
+                  edition = re.search(r"Mise à jour\s*:\s*([^\n]+)", couverture)
+                  if "DR-12-CDA" not in couverture or not edition:
+                      raise ValueError("Couverture du référentiel non reconnue.")
+                  for page in pdf.pages:
+                      lignes = (page.extract_text(y_tolerance=5) or "").splitlines()
+                      if not lignes and not page.chars:
+                          continue
+                      if not lignes:
+                          raise ValueError(f"Page PDF illisible : {page.page_number}")
+                      if not any(re.fullmatch("Chimie de l[’']air", ligne) for ligne in lignes):
+                          continue
+                      if not lignes[-1].isdigit():
+                          raise ValueError(f"Numéro de page imprimé manquant : {page.page_number}")
+                      page_imprimee = int(lignes[-1])
+                      en_section = False
+                      for position, ligne in enumerate(lignes[:-1]):
+                          if re.fullmatch("Chimie de l[’']air", ligne):
+                              if lignes[position + 1] != "Domaine Paramètre":
+                                  raise ValueError("En-tête des domaines non reconnu.")
+                              en_section = True
+                              continue
+                          if not en_section or ligne == "Domaine Paramètre":
+                              continue
+                          if lignes[position + 1] == "Domaine Paramètre":
+                              break
+                          entree = re.fullmatch(r"(\d{3}) (.+)", ligne)
+                          if entree:
+                              domaine, ligne = entree.groups()
+                              if domaine in domaines:
+                                  raise ValueError(f"Domaine répété dans le référentiel : {domaine}")
+                              domaines.add(domaine)
+                          if domaine is None or len(ligne) < 2:
+                              raise ValueError(f"Ligne de référentiel mal formée : {ligne}")
+                          options.append([ligne, domaine, page_imprimee])
+              if len(domaines) < 24 or not {"400", "416", "552"} <= domaines or len(options) < 200:
+                  raise ValueError("La section de chimie de l’air semble incomplète.")
+              return edition[1].strip(), domaines, options
+          
+          
+          def lire_registre():
+              page = BeautifulSoup(telecharger(REGISTRE), "html.parser", from_encoding="windows-1252")
+              liens = {
+                  urljoin(REGISTRE, a["href"])
+                  for a in page.select("a[href]")
+                  if "DR-12-CDA" in a["href"] and a["href"].lower().endswith(".pdf")
+              }
+              if len(liens) != 1:
+                  raise ValueError("Lien unique du référentiel introuvable.")
+              lignes = []
+              for tableau in page.find_all("table"):
+                  for ligne in tableau.find_all("tr", recursive=False):
+                      cellules = ligne.find_all("td", recursive=False)
+                      if len(cellules) == 4:
+                          numero = cellules[0].get_text(" ", strip=True)
+                          if re.fullmatch(r"\d{3,5}(?:\s*\*+)?", numero):
+                              lignes.append(cellules)
+              if len(lignes) < 30:
+                  raise ValueError("Registre incomplet ou structure HTML modifiée.")
+              return liens.pop(), lignes
+          
+          
+          def lire_laboratoires(lignes, domaines):
+              laboratoires = []
+              numeros = set()
+              for numero, organisme, codes, portee in lignes:
+                  identifiant = re.search(r"\d+", numero.get_text()).group()
+                  texte_codes = codes.get_text(" ", strip=True)
+                  texte_codes = re.split(r"\*\s*Domaines?\b", texte_codes, maxsplit=1)[0]
+                  if not re.fullmatch(r"\d{1,4}(?:[\s,*;]+\d{1,4})*[\s,*;]*", texte_codes):
+                      raise ValueError(f"Liste de domaines non reconnue pour {identifiant} : {texte_codes}")
+                  retenus = sorted(domaines.intersection(re.findall(r"\d+", texte_codes)))
+                  if not retenus:
+                      continue
+                  if identifiant in numeros:
+                      raise ValueError(f"Numéro d'établissement répété : {identifiant}")
+                  numeros.add(identifiant)
+                  texte_organisme = [" ".join(chaine.split()) for chaine in organisme.stripped_strings]
+                  nom = texte_organisme[0]
+                  adresse = " ".join(texte_organisme[1:])
+                  for chaine in texte_organisme[1:]:
+                      ville = re.match(r"(.+?)\s*\(Québec\)", chaine)
+                      if ville:
+                          nom += f" — {ville[1]}"
+                          break
+                  if not adresse:
+                      raise ValueError(f"Adresse manquante pour {identifiant}.")
+                  liens = [a["href"] for a in portee.select("a[href]") if a["href"].lower().endswith(".pdf")]
+                  if len(liens) != 1:
+                      raise ValueError(f"Lien vers la portée introuvable pour {identifiant}.")
+                  url = urljoin(REGISTRE, liens[0])
+                  with ouvrir_pdf(url) as pdf:
+                      premiere = pdf.pages[0].extract_text() or ""
+                      if not re.search(rf"Laboratoire accrédité n[oº°]\s*{identifiant}\b", premiere):
+                          raise ValueError(f"Numéro incohérent dans le PDF de portée : {identifiant}")
+                      texte = "\n".join(p.extract_text(y_tolerance=5) or "" for p in pdf.pages)
+                      if not re.search(r"^Chimie de l[’']air\b", texte, re.M):
+                          raise ValueError(f"Section de chimie de l’air absente de la portée {identifiant}.")
+                      presents = set(re.findall(r"^\s*(\d{3})(?:\s|$)", texte, re.M))
+                      absents = set(retenus) - presents
+                      if absents:
+                          raise ValueError(f"Portée {identifiant} : codes introuvables {sorted(absents)}")
+                  laboratoires.append([identifiant, nom, " ".join(retenus), url])
+              if not laboratoires:
+                  raise ValueError("Aucun laboratoire de chimie de l’air trouvé.")
+              return sorted(laboratoires, key=lambda entree: entree[1].casefold())
+          
+          
+          def remplacer(texte, motif, valeur):
+              resultat, nombre = re.subn(motif, lambda _: valeur, texte)
+              if nombre != 1:
+                  raise ValueError(f"La page du site a changé : emplacement attendu unique ({motif}).")
+              return resultat
+          
+          
+          def javascript(valeur):
+              return json.dumps(valeur, ensure_ascii=False).replace("<", r"\u003c")
+          
+          
+          def generer(source, destination):
+              lien, lignes = lire_registre()
+              edition, domaines, options = referentiel(lien)
+              laboratoires = lire_laboratoires(lignes, domaines)
+              date = datetime.now(ZoneInfo("America/Toronto")).strftime("%Y-%m-%d")
+              page = source.read_text(encoding="utf-8")
+              page = remplacer(page, r"(?m)^const labs=.*;$", f"const labs={javascript(laboratoires)};")
+              page = remplacer(page, r"(?m)^const opts=.*;$", f"const opts={javascript(options)};")
+              page = remplacer(
+                  page, r"a\.href='https://www\.ceaeq\.gouv\.qc\.ca/accreditation/pala/portee-accreditation/'\+l\[0\]\+'-portee\.pdf';",
+                  "a.href=l[3];",
+              )
+              page = remplacer(
+                  page, r'href="https://www\.ceaeq\.gouv\.qc\.ca/accreditation/pala/[^"]+\.pdf">Référentiel officiel',
+                  f'href="{html.escape(lien, quote=True)}">Référentiel officiel',
+              )
+              page = remplacer(
+                  page, r"<p>V1\.3 préliminaire · Données consultées le [^<]+</p>",
+                  f"<p>V1.3 · Sources vérifiées le {date}</p>",
+              )
+              page = remplacer(
+                  page, r'<section class="warn">[^<]+</section>',
+                  f'<section class="warn">Chimie de l’air · Référentiel DR-12-CDA du '
+                  f'{html.escape(edition)} · {len(domaines)} domaines · {len(laboratoires)} '
+                  'établissements offrant des services à la clientèle externe. '
+                  'La recherche par paramètre trouve des domaines. Consultez la portée officielle '
+                  'du laboratoire pour vérifier le paramètre, la méthode et les conditions applicables.</section>',
+              )
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              destination.write_text(page, encoding="utf-8")
+              print(f"{len(domaines)} domaines, {len(options)} entrées du référentiel et "
+                    f"{len(laboratoires)} portées vérifiées.")
+          
+          
+          if __name__ == "__main__":
+              generer(Path(sys.argv[1]), Path(sys.argv[2]))
+          PY
+      - name: Conserver l’aperçu du test
+        if: github.event_name == 'workflow_dispatch' && !inputs.publier
+        uses: actions/upload-artifact@v4
+        with:
+          name: apercu-consulair
+          path: site/index.html
+          if-no-files-found: error
+          retention-days: 7
+      - name: Préparer la publication GitHub Pages
+        if: github.event_name == 'schedule' || inputs.publier
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  publier:
+    if: github.event_name == 'schedule' || inputs.publier
+    needs: verifier
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.site.outputs.page_url }}
+    steps:
+      - name: Publier Consulair
+        id: site
+        uses: actions/deploy-pages@v4
